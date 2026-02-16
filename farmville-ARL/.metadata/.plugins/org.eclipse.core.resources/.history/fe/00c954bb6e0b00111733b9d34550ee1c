@@ -1,0 +1,75 @@
+package com.example.farmville_maven;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+public class Loggers {
+
+    private static final DateTimeFormatter FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private boolean ejecutadoERR = false;
+    private boolean ejecutadoDUP = false;
+
+    private static final Logger logger = LoggerFactory.getLogger(Loggers.class);
+
+    public void Errores(Path path, String log) {
+
+        try {
+
+            StringBuilder sb = new StringBuilder();
+
+            if (!ejecutadoERR) {
+                String fecha = LocalDateTime.now().format(FORMATTER);
+                if (path.toFile().length() != 0) {
+                    sb.append(System.lineSeparator());
+                }
+                sb.append("[").append(fecha).append("] ----------------------------------");
+                sb.append(System.lineSeparator());
+                ejecutadoERR = true;
+            }
+
+            sb.append(log);
+            sb.append(System.lineSeparator());
+
+            Files.write(path, sb.toString().getBytes(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+
+            logger.info("Deteniendo el programa");
+
+        } catch (Exception e) {
+            logger.error("Error escribiendo en errores.log", e);
+        }
+    }
+
+    public void Duplicados(Path path, String log) {
+
+        try {
+
+            StringBuilder sb = new StringBuilder();
+
+            if (!ejecutadoDUP) {
+                String fecha = LocalDateTime.now().format(FORMATTER);
+                if (path.toFile().length() != 0) {
+                    sb.append(System.lineSeparator());
+                }
+                sb.append("[").append(fecha).append("] ----------------------------------");
+                sb.append(System.lineSeparator());
+                ejecutadoDUP = true;
+            }
+
+            sb.append(log);
+            sb.append(System.lineSeparator());
+
+            Files.write(path, sb.toString().getBytes(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+
+        } catch (Exception e) {
+            logger.error("Error escribiendo en duplicados.log", e);
+        }
+    }
+
+}

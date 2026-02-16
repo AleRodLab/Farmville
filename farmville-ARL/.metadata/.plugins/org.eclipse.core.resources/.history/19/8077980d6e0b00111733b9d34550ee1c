@@ -1,0 +1,9 @@
+URL=jdbc:mysql://localhost:3309/farmville?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC
+
+USER=root
+PASSWORD=1234
+
+CSV=C:/Users/alejandro.rodriguez/Documents/proyecto_farmville/farmville-ARL/ficheros_csv_farmvile
+
+ERRORES=C:/Users/alejandro.rodriguez/Documents/proyecto_farmville/farmville-ARL/errores.log
+DUPLICADOS=C:/Users/alejandro.rodriguez/Documents/proyecto_farmville/farmville-ARL/duplicados.log

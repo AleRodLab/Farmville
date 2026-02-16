@@ -1,0 +1,126 @@
+package com.example.farmville_maven;
+
+import readers.CSVConstrucciones;
+import readers.CSVGranjeroGranjero;
+import readers.CSVGranjeros;
+import readers.CSVPlantaciones;
+import readers.CSVRiegos;
+import readers.CSVTractores;
+
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.util.Properties;
+import java.io.InputStream;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+public class FarmvilleMavenApplication {
+
+    private static final Logger logger = LoggerFactory.getLogger(FarmvilleMavenApplication.class);
+    private static Loggers loggers;
+
+    private static Path errores;
+    private static Path duplicados;
+    private static final Properties prop = new Properties();
+
+    public static void main(String[] args) {
+
+        loggers = new Loggers();
+
+        try {
+            if (args != null && args.length > 0) {
+                Path configPath = Paths.get(args[0]);
+                if (!Files.exists(configPath)) {
+                    logger.error("No existe el fichero de propiedades en la ruta indicada: {}", configPath);
+                    return;
+                }
+
+                try (InputStream in = Files.newInputStream(configPath)) {
+                    prop.load(in);
+                }
+            } else {
+                logger.warn("No se recibió ruta por parámetro. Se usará config.properties del classpath.");
+                try (InputStream in = FarmvilleMavenApplication.class.getClassLoader()
+                        .getResourceAsStream("config.properties")) {
+                    if (in == null) {
+                        logger.error("No existe config.properties en classpath y tampoco se indicó parámetro.");
+                        return;
+                    }
+                    prop.load(in);
+                }
+            }
+
+            errores = Paths.get(prop.getProperty("ERRORES"));
+            duplicados = Paths.get(prop.getProperty("DUPLICADOS"));
+
+        } catch (Exception e) {
+            logger.error("No se pudo cargar la configuración de la aplicación", e);
+            return;
+        }
+
+        Path rutaCSV = Paths.get(prop.getProperty("CSV"));
+
+        CSVGranjeros granjeros = new CSVGranjeros();
+        CSVPlantaciones plantaciones = new CSVPlantaciones();
+        CSVRiegos riegos = new CSVRiegos();
+        CSVConstrucciones construcciones = new CSVConstrucciones();
+        CSVTractores tractores = new CSVTractores();
+        CSVGranjeroGranjero granjeroGranjero = new CSVGranjeroGranjero();
+
+        try (Connection conn = getConnection()) {
+            try {
+                granjeros.LeerCSV(rutaCSV, conn, loggers, duplicados);
+            } catch (Exception e) {
+                loggers.Errores(errores, e.toString());
+                throw new RuntimeException("Error importando granjeros: " + e.getMessage(), e);
+            }
+            try {
+                plantaciones.LeerCSV(rutaCSV, conn, loggers, duplicados);
+            } catch (Exception e) {
+                loggers.Errores(errores, e.toString());
+                throw new RuntimeException("Error importando plantaciones: " + e.getMessage(), e);
+            }
+            try {
+                riegos.LeerCSV(rutaCSV, conn, loggers, duplicados);
+            } catch (Exception e) {
+                loggers.Errores(errores, e.toString());
+                throw new RuntimeException("Error importando riegos: " + e.getMessage(), e);
+            }
+            try {
+                construcciones.LeerCSV(rutaCSV, conn, loggers, duplicados);
+            } catch (Exception e) {
+                loggers.Errores(errores, e.toString());
+                throw new RuntimeException("Error importando construcciones: " + e.getMessage(), e);
+            }
+            try {
+                tractores.LeerCSV(rutaCSV, conn, loggers, duplicados);
+            } catch (Exception e) {
+                loggers.Errores(errores, e.toString());
+                throw new RuntimeException("Error importando tractores: " + e.getMessage(), e);
+            }
+            try {
+                granjeroGranjero.LeerCSV(rutaCSV, conn, loggers, duplicados);
+            } catch (Exception e) {
+                loggers.Errores(errores, e.toString());
+                throw new RuntimeException("Error importando granjero_granjero: " + e.getMessage(), e);
+            }
+        } catch (SQLException e) {
+            logger.error("No se pudo abrir o cerrar la conexión con base de datos", e);
+        }
+    }
+
+    public static Connection getConnection() throws SQLException {
+        String URL = prop.getProperty("URL");
+        String USER = prop.getProperty("USER");
+        String PASSWORD = prop.getProperty("PASSWORD");
+
+        Connection conn = DriverManager.getConnection(URL, USER, PASSWORD);
+        conn.setAutoCommit(false);
+        return conn;
+    }
+}

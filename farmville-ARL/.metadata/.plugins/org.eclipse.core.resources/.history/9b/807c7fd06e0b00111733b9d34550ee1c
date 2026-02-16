@@ -1,0 +1,402 @@
+package readers;
+
+import com.example.farmville_maven.Loggers;
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVParser;
+import org.apache.commons.csv.CSVRecord;
+import org.slf4j.Logger;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.nio.file.Path;
+import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.util.ArrayList;
+import java.util.List;
+
+public final class CSVUtils {
+
+    private CSVUtils() {
+    }
+
+    public static void importarCsv(Path rutaBase,
+                                   String carpeta,
+                                   String nombreArchivo,
+                                   String tabla,
+                                   Connection conn,
+                                   Logger logger,
+                                   Loggers appLoggers,
+                                   Path duplicadosPath) throws IOException, SQLException {
+
+        Path rutaFinal = rutaBase.resolve(carpeta).resolve(nombreArchivo);
+
+        CSVFormat format = CSVFormat.DEFAULT.builder()
+                .setHeader()
+                .setSkipHeaderRecord(true)
+                .setIgnoreEmptyLines(true)
+                .setTrim(true)
+                .build();
+
+        try (Reader reader = Files.newBufferedReader(rutaFinal);
+             CSVParser parser = format.parse(reader)) {
+
+            List<String> columnas = parser.getHeaderNames();
+            if (columnas.isEmpty()) {
+                throw new IllegalArgumentException("No se han detectado columnas en la cabecera: " + rutaFinal);
+            }
+
+            String sqlInsert = buildInsertSql(tabla, columnas);
+            int idIndex = findIdColumnIndex(columnas);
+            List<Integer> keyIndexes = resolveKeyColumnIndexes(columnas, idIndex);
+            if (keyIndexes.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "No se han encontrado columnas clave (id o id_*) en: " + rutaFinal);
+            }
+
+            List<String> keyColumns = extractColumnsByIndexes(columnas, keyIndexes);
+
+            int inserted = 0;
+            int updated = 0;
+            int duplicated = 0;
+
+            Savepoint savepointEntidad = conn.setSavepoint("SP_" + tabla);
+            boolean entidadCommitHecho = false;
+
+            try (PreparedStatement psInsert = conn.prepareStatement(sqlInsert)) {
+                for (CSVRecord record : parser) {
+                    if (record.size() != columnas.size()) {
+                        throw new IllegalArgumentException(
+                                "Número de valores distinto al de columnas en archivo " + rutaFinal
+                                        + " para clave " + getRecordKey(record, keyIndexes) + ".");
+                    }
+
+                    List<String> incomingValues = new ArrayList<>();
+                    for (int i = 0; i < columnas.size(); i++) {
+                        String valor = normalizeIncoming(record.get(i));
+                        incomingValues.add(valor);
+                        if (valor == null) {
+                            psInsert.setObject(i + 1, null);
+                        } else {
+                            psInsert.setString(i + 1, valor);
+                        }
+                    }
+
+                    List<String> keyValues = extractValuesByIndexes(incomingValues, keyIndexes);
+                    validateKeyValues(keyValues, keyColumns, rutaFinal);
+                    String recordKey = formatKeyData(keyColumns, keyValues);
+
+                    try {
+                        psInsert.executeUpdate();
+                        inserted++;
+                    } catch (SQLException e) {
+                        if (!isDuplicateKey(e)) {
+                            throw new SQLException(
+                                    "Error SQL en archivo " + rutaFinal + " para clave " + recordKey + ": " + e.getMessage(),
+                                    e);
+                        }
+
+                        List<String> existingValues = fetchExistingValues(conn, tabla, columnas, keyColumns, keyValues);
+                        if (existingValues == null) {
+                            throw new SQLException(
+                                    "Error SQL en archivo " + rutaFinal + " para clave " + recordKey
+                                            + ": clave duplicada pero no se encontró registro existente.",
+                                    e);
+                        }
+
+                        if (rowsAreEqual(existingValues, incomingValues)) {
+                            duplicated++;
+                            appLoggers.Duplicados(duplicadosPath,
+                                    "Archivo " + rutaFinal + " | " + formatRowData(columnas, incomingValues));
+                            continue;
+                        }
+
+                        int updatedRows = runUpdate(conn, tabla, columnas, keyIndexes, keyColumns, keyValues, incomingValues);
+                        if (updatedRows == 0) {
+                            throw new SQLException(
+                                    "No se pudo actualizar el registro para clave " + recordKey + " en " + rutaFinal + ".",
+                                    e);
+                        }
+
+                        updated++;
+                        logger.warn("ACTUALIZADO: {}", formatRowData(columnas, incomingValues));
+                    }
+                }
+
+                conn.commit();
+                entidadCommitHecho = true;
+                logger.info("Importación completada de {}: {} insertados, {} actualizados, {} duplicados omitidos",
+                        rutaFinal, inserted, updated, duplicated);
+            } catch (SQLException | IllegalArgumentException e) {
+                if (!entidadCommitHecho) {
+                    try {
+                        conn.rollback(savepointEntidad);
+                    } catch (SQLException rollbackEx) {
+                        e.addSuppressed(rollbackEx);
+                    }
+                }
+                throw e;
+            }
+
+        }
+    }
+
+    private static int runUpdate(Connection conn,
+                                 String tabla,
+                                 List<String> columnas,
+                                 List<Integer> keyIndexes,
+                                 List<String> keyColumns,
+                                 List<String> keyValues,
+                                 List<String> values) throws SQLException {
+        String sqlUpdate = buildUpdateSql(tabla, columnas, keyIndexes, keyColumns);
+        try (PreparedStatement psUpdate = conn.prepareStatement(sqlUpdate)) {
+            int param = 1;
+            for (int i = 0; i < columnas.size(); i++) {
+                if (keyIndexes.contains(i)) {
+                    continue;
+                }
+                String value = values.get(i);
+                if (value == null) {
+                    psUpdate.setObject(param++, null);
+                } else {
+                    psUpdate.setString(param++, value);
+                }
+            }
+
+            for (String keyValue : keyValues) {
+                psUpdate.setString(param++, keyValue);
+            }
+
+            return psUpdate.executeUpdate();
+        }
+    }
+
+    private static List<String> fetchExistingValues(Connection conn,
+                                                    String tabla,
+                                                    List<String> columnas,
+                                                    List<String> keyColumns,
+                                                    List<String> keyValues) throws SQLException {
+        String sqlSelect = buildSelectByKeysSql(tabla, columnas, keyColumns);
+        try (PreparedStatement psSelect = conn.prepareStatement(sqlSelect)) {
+            for (int i = 0; i < keyValues.size(); i++) {
+                psSelect.setString(i + 1, keyValues.get(i));
+            }
+
+            try (ResultSet rs = psSelect.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+
+                List<String> existing = new ArrayList<>();
+                for (String columna : columnas) {
+                    String value = rs.getString(columna);
+                    existing.add(normalizeIncoming(value));
+                }
+                return existing;
+            }
+        }
+    }
+
+    private static boolean rowsAreEqual(List<String> existing, List<String> incoming) {
+        if (existing.size() != incoming.size()) {
+            return false;
+        }
+        for (int i = 0; i < existing.size(); i++) {
+            String a = existing.get(i);
+            String b = incoming.get(i);
+            if (a == null && b == null) {
+                continue;
+            }
+            if (a == null || b == null || !a.equals(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isDuplicateKey(SQLException e) {
+        return "23000".equals(e.getSQLState()) || e.getErrorCode() == 1062;
+    }
+
+    private static int findIdColumnIndex(List<String> columnas) {
+        for (int i = 0; i < columnas.size(); i++) {
+            if ("id".equalsIgnoreCase(columnas.get(i))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static List<Integer> resolveKeyColumnIndexes(List<String> columnas, int idIndex) {
+        List<Integer> keyIndexes = new ArrayList<>();
+
+        if (idIndex >= 0) {
+            keyIndexes.add(idIndex);
+            return keyIndexes;
+        }
+
+        for (int i = 0; i < columnas.size(); i++) {
+            if (columnas.get(i).toLowerCase().startsWith("id_")) {
+                keyIndexes.add(i);
+            }
+        }
+
+        return keyIndexes;
+    }
+
+    private static List<String> extractColumnsByIndexes(List<String> columnas, List<Integer> indexes) {
+        List<String> result = new ArrayList<>();
+        for (Integer index : indexes) {
+            result.add(columnas.get(index));
+        }
+        return result;
+    }
+
+    private static List<String> extractValuesByIndexes(List<String> values, List<Integer> indexes) {
+        List<String> result = new ArrayList<>();
+        for (Integer index : indexes) {
+            result.add(values.get(index));
+        }
+        return result;
+    }
+
+    private static void validateKeyValues(List<String> keyValues,
+                                          List<String> keyColumns,
+                                          Path rutaFinal) {
+        for (int i = 0; i < keyValues.size(); i++) {
+            if (keyValues.get(i) == null) {
+                throw new IllegalArgumentException(
+                        "La columna clave '" + keyColumns.get(i) + "' está vacía en archivo " + rutaFinal + ".");
+            }
+        }
+    }
+
+    private static String getRecordKey(CSVRecord record, List<Integer> keyIndexes) {
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+
+        for (Integer keyIndex : keyIndexes) {
+            if (!first) {
+                sb.append(", ");
+            }
+            first = false;
+
+            String keyValue = "<fuera_rango>";
+            if (keyIndex >= 0 && keyIndex < record.size()) {
+                String normalized = normalizeIncoming(record.get(keyIndex));
+                keyValue = normalized == null ? "<null>" : normalized;
+            }
+            sb.append(keyValue);
+        }
+
+        sb.append("]");
+        return sb.toString();
+    }
+
+    private static String normalizeIncoming(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static String formatRowData(List<String> columnas, List<String> valores) {
+        StringBuilder sb = new StringBuilder("(");
+        for (int i = 0; i < columnas.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(columnas.get(i)).append("=").append(valores.get(i));
+        }
+        sb.append(")");
+        return sb.toString();
+    }
+
+    private static String formatKeyData(List<String> keyColumns, List<String> keyValues) {
+        StringBuilder sb = new StringBuilder("(");
+        for (int i = 0; i < keyColumns.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(keyColumns.get(i)).append("=").append(keyValues.get(i));
+        }
+        sb.append(")");
+        return sb.toString();
+    }
+
+    private static String buildInsertSql(String tableName, List<String> columnas) {
+        StringBuilder sb = new StringBuilder("INSERT INTO `").append(tableName).append("` (");
+
+        for (int i = 0; i < columnas.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append("`").append(columnas.get(i)).append("`");
+        }
+
+        sb.append(") VALUES (");
+        for (int i = 0; i < columnas.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append("?");
+        }
+        sb.append(")");
+
+        return sb.toString();
+    }
+
+    private static String buildSelectByKeysSql(String tableName, List<String> columnas, List<String> keyColumns) {
+        StringBuilder sb = new StringBuilder("SELECT ");
+        for (int i = 0; i < columnas.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append("`").append(columnas.get(i)).append("`");
+        }
+        sb.append(" FROM `").append(tableName).append("` WHERE ");
+        appendWhereKeys(sb, keyColumns);
+        sb.append(" LIMIT 1");
+        return sb.toString();
+    }
+
+    private static String buildUpdateSql(String tableName,
+                                         List<String> columnas,
+                                         List<Integer> keyIndexes,
+                                         List<String> keyColumns) {
+        StringBuilder sb = new StringBuilder("UPDATE `").append(tableName).append("` SET ");
+        boolean first = true;
+        for (int i = 0; i < columnas.size(); i++) {
+            if (keyIndexes.contains(i)) {
+                continue;
+            }
+            if (!first) {
+                sb.append(", ");
+            }
+            sb.append("`").append(columnas.get(i)).append("` = ?");
+            first = false;
+        }
+
+        if (first) {
+            String firstKey = keyColumns.get(0);
+            sb.append("`").append(firstKey).append("` = `").append(firstKey).append("`");
+        }
+
+        sb.append(" WHERE ");
+        appendWhereKeys(sb, keyColumns);
+        return sb.toString();
+    }
+
+    private static void appendWhereKeys(StringBuilder sb, List<String> keyColumns) {
+        for (int i = 0; i < keyColumns.size(); i++) {
+            if (i > 0) {
+                sb.append(" AND ");
+            }
+            sb.append("`").append(keyColumns.get(i)).append("` = ?");
+        }
+    }
+}
